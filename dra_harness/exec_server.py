@@ -56,14 +56,18 @@ def _require_workdir():
         )
 
 
+CLOSED_BOOK = tools.closed_book()
+
 mcp = FastMCP(
     name="dra-exec-tools",
     instructions=(
         "Execution and file tools for deep research analysis. Use python_execute "
         "for calculations and data processing, bash_execute for shell operations, "
         "read_file / search_in_file / list_directory to inspect task files, "
-        "write_file to produce deliverables, web_search / web_fetch for external "
-        "information, and calculator for quick arithmetic."
+        "write_file to produce deliverables, "
+        + ("" if CLOSED_BOOK else "web_search / web_fetch for external information, ")
+        + "and calculator for quick arithmetic."
+        + (" This is a closed-book run: there is no web access." if CLOSED_BOOK else "")
     ),
 )
 
@@ -107,14 +111,14 @@ def search_in_file(path: str, query: str, context_lines: int = 3) -> str:
                          {"path": path, "query": query, "context_lines": context_lines})
 
 
-@mcp.tool()
-def web_search(query: str, max_results: int = 5) -> str:
-    return tools.execute("web_search", {"query": query, "max_results": max_results})
+if not CLOSED_BOOK:                      # closed-book runs never see the web tools (tools.exposed_tool_names)
+    @mcp.tool()
+    def web_search(query: str, max_results: int = 5) -> str:
+        return tools.execute("web_search", {"query": query, "max_results": max_results})
 
-
-@mcp.tool()
-def web_fetch(url: str) -> str:
-    return tools.execute("web_fetch", {"url": url})
+    @mcp.tool()
+    def web_fetch(url: str) -> str:
+        return tools.execute("web_fetch", {"url": url})
 
 
 @mcp.tool()
@@ -131,7 +135,7 @@ def _check_registry_parity():
     if asyncio.iscoroutine(_listed):
         _listed = asyncio.run(_listed)
     exposed = {t.name for t in _listed}
-    registered = set(tools.TOOL_REGISTRY.keys())
+    registered = tools.exposed_tool_names()          # the registry, minus the web tools in a closed-book run
     missing = registered - exposed
     extra = exposed - registered
     if missing:
@@ -141,8 +145,8 @@ def _check_registry_parity():
         )
     if extra:
         logger.warning("exec_server exposes tools not in tools.py: %s", sorted(extra))
-    logger.info("Tool parity OK: %d tools exposed, matching tools.TOOL_REGISTRY",
-                len(exposed))
+    logger.info("Tool parity OK: %d tools exposed, matching tools.TOOL_REGISTRY%s",
+                len(exposed), " (closed-book: web tools withheld)" if CLOSED_BOOK else "")
 
 
 _check_registry_parity()

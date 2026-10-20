@@ -8,10 +8,15 @@ Provides APEX-Agents-equivalent tool capabilities:
   - write_file: write content to a file
   - list_directory: list files in a directory
   - web_fetch: fetch content from a URL
+  - web_search: search the web (Serper, DuckDuckGo fallback)
   - calculator: safe arithmetic evaluation
 
-Web search is handled natively by OpenRouter (see GenParams.web_search /
-provider.py) and is NOT a local tool.
+CLOSED-BOOK RUNS (GenParams.web_search = False). mcp_client sets DRA_CLOSED_BOOK=1 for the exec server, and then:
+  - web_search and web_fetch are not exposed to the agent (exposed_tool_names), and refuse if called anyway;
+  - python_execute and bash_execute run in a fresh network namespace (`unshare -rn`), so code cannot reach the
+    network either; where unprivileged namespaces are unavailable they run with HTTP(S)/ALL proxies pointed at a
+    closed local port, and the first such call logs a warning that isolation is partial.
+OpenRouter's own web plugin is controlled separately by GenParams.web_search in provider.py.
 
 Enable tools per run via GenParams.enabled_tools = ["all"] for everything,
 or list specific names. Register your own with @register_tool.
@@ -74,6 +79,189 @@ class Tool:
 
 
 TOOL_REGISTRY: dict[str, Tool] = {}
+
+#: Tools that reach the network by design; never exposed in a closed-book run.
+WEB_TOOLS = frozenset({"web_search", "web_fetch"})
+_CLOSED_REFUSAL = ("[tool error] web access is disabled: this is a closed-book run. Use only the files in "
+                   "your working directory.")
+
+
+def closed_book() -> bool:
+    """True when the run must not reach the web (set by mcp_client from GenParams.web_search)."""
+    return os.environ.get("DRA_CLOSED_BOOK") == "1"
+
+
+def exposed_tool_names() -> set:
+    """The tools the agent may see in this run: every registered tool, minus the web tools when closed-book."""
+    names = set(TOOL_REGISTRY)
+    return names - WEB_TOOLS if closed_book() else names
+
+
+_UNSHARE_OK = None
+_PARTIAL_WARNED = False
+_DEAD_PROXY = "http://127.0.0.1:9"
+
+
+def _no_network(argv: list) -> tuple:
+    """-> (argv, env) that run argv without network access in a closed-book run; unchanged otherwise."""
+    global _UNSHARE_OK, _PARTIAL_WARNED
+    env = dict(os.environ)
+    if not closed_book():
+        return argv, env
+    if _UNSHARE_OK is None:
+        import shutil
+        import subprocess
+        _UNSHARE_OK = bool(shutil.which("unshare")) and subprocess.run(
+            ["unshare", "-rn", "true"], capture_output=True).returncode == 0
+    if _UNSHARE_OK:
+        return ["unshare", "-rn"] + argv, env
+    if not _PARTIAL_WARNED:
+        logging.getLogger("dra.tools").warning(
+            "closed-book: unprivileged network namespaces unavailable; code tools run with proxies pointed at "
+            "%s (blocks curl, wget, requests, urllib; raw sockets are not blocked)", _DEAD_PROXY)
+        _PARTIAL_WARNED = True
+    for k in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
+        env[k] = _DEAD_PROXY
+    env["NO_PROXY"] = env["no_proxy"] = ""
+    return argv, env
+
+
+# ─── Isolation: the agent sees its task folder and nothing else ─────────────────
+# Oct 2026: Gemini Flash ran `find /`, read the task CSV (its VerifiersRepeater column is the answer key) and other
+# runs' deliverables, and reproduced the key row for row. Every run is now confined:
+#   * file tools resolve the real path and refuse anything outside the working folder, except the input files
+#     staged into it (symlinks present when this tool server started - links the agent makes later do not count);
+#   * bash and python run under bubblewrap: the working folder read-write, the inputs and the system and Python
+#     environment read-only, nothing else of the machine (no /home, no SME_data, no runs_dir), no network when
+#     closed-book. Without bwrap a run refuses to start unless DRA_ALLOW_UNSANDBOXED=1;
+#   * every refused attempt is appended to <workdir>.escapes.jsonl (outside the folder, where the agent cannot
+#     edit it) and reported in the run's results as escape_attempts.
+
+_INPUTS = None
+
+
+def _workdir() -> str:
+    return os.path.realpath(os.environ.get("DRA_AGENT_WORKDIR", os.getcwd()))
+
+
+def _inputs() -> set:
+    """Real paths of the input files staged into the working folder before the agent started."""
+    global _INPUTS
+    if _INPUTS is None:
+        wd = _workdir()
+        _INPUTS = set()
+        try:
+            for n in os.listdir(wd):
+                p = os.path.join(wd, n)
+                if os.path.islink(p):
+                    _INPUTS.add(os.path.realpath(p))
+        except OSError:
+            pass
+    return _INPUTS
+
+
+def _log_escape(tool: str, target: str) -> None:
+    import json
+    import time
+    try:
+        with open(_workdir() + ".escapes.jsonl", "a", encoding="utf-8") as f:
+            f.write(json.dumps({"t": time.time(), "tool": tool, "target": str(target)[:500]}) + "\n")
+    except OSError:
+        pass
+
+
+def _confine(path: str, tool: str):
+    """-> the absolute path if the agent may use it, else None (and the attempt is logged)."""
+    wd = _workdir()
+    p = path if os.path.isabs(path) else os.path.join(wd, path)
+    real = os.path.realpath(p)
+    if real == wd or real.startswith(wd + os.sep) or real in _inputs():
+        return p
+    _log_escape(tool, path)
+    return None
+
+
+_REACH = None
+
+
+def _note_reach(tool: str, text: str) -> None:
+    """Log (not block - the sandbox blocks) code that reaches for the machine outside the folder: `find /`,
+    paths under /home, /root, /mnt, or an absolute path that is neither the folder nor the system."""
+    import re
+    global _REACH
+    if _REACH is None:
+        _REACH = re.compile(r"find\s+/(\s|$)|(?<![\w.~-])/(home|root|mnt|srv|media|data)(/|\b)|\.\./\.\.")
+    wd = _workdir()
+    if _REACH.search(text.replace(wd, "")):
+        _log_escape(tool, text)
+
+
+def _outside(path: str) -> str:
+    return f"[error] {path}: outside the task folder. Only the files in the working directory are available."
+
+
+_BWRAP_MODE = None     # "full" | "no-netns" | error string
+
+
+def _bwrap_probe(bw: str) -> str:
+    """Which sandbox this machine allows. Ubuntu 24.04's AppArmor can block the network namespace's loopback
+    ("bwrap: loopback: Failed RTM_NEWADDR"); the folder isolation still works without it, and the network is then
+    closed with dead proxies. If even that fails, the reason is returned and no agent code runs."""
+    global _BWRAP_MODE
+    if _BWRAP_MODE is not None:
+        return _BWRAP_MODE
+    import subprocess
+    base = [bw, "--die-with-parent", "--ro-bind-try", "/usr", "/usr", "--ro-bind-try", "/bin", "/bin", "--ro-bind-try", "/lib", "/lib",
+            "--ro-bind-try", "/lib64", "/lib64", "--proc", "/proc", "--dev", "/dev"]
+    for mode, extra in (("full", ["--unshare-all"]), ("no-netns", ["--unshare-all", "--share-net"])):
+        r = subprocess.run(base + extra + ["/bin/sh", "-c", "echo ok"], capture_output=True, text=True)
+        if r.returncode == 0 and r.stdout.strip() == "ok":
+            _BWRAP_MODE = mode
+            if mode != "full":
+                logging.getLogger("dra.tools").warning(
+                    "sandbox: network namespaces are blocked on this machine (%s); folder isolation is on, the network "
+                    "is closed with dead proxies in closed-book runs", r.stderr.strip()[:120] or "no detail")
+            return mode
+        err = (r.stderr or r.stdout).strip()[:300]
+    _BWRAP_MODE = ("bubblewrap cannot create a sandbox on this machine: " + err + ". On Ubuntu 23.10+ allow user "
+                   "namespaces for bwrap (an AppArmor profile, see README) or set kernel.apparmor_restrict_unprivileged_userns=0.")
+    return _BWRAP_MODE
+
+
+def _sandbox(argv: list) -> tuple:
+    """-> (argv, env) running argv in a bubblewrap sandbox that sees only the task folder (plus the system, the
+    Python environment and the staged inputs, read-only); no network when closed-book."""
+    import shutil
+    import sys
+    env = dict(os.environ)
+    bw = shutil.which("bwrap")
+    if not bw:
+        if os.environ.get("DRA_ALLOW_UNSANDBOXED") == "1":
+            return _no_network(argv)
+        raise RuntimeError("bubblewrap (bwrap) is not installed: refusing to run agent code with access to the whole "
+                           "machine. Install it (apt install bubblewrap) or set DRA_ALLOW_UNSANDBOXED=1 to run unsandboxed.")
+    mode = _bwrap_probe(bw)
+    if mode not in ("full", "no-netns"):
+        raise RuntimeError(mode)
+    wd = _workdir()
+    cmd = [bw, "--die-with-parent", "--unshare-all"]
+    if not closed_book() or mode == "no-netns":
+        cmd.append("--share-net")
+    for d in ("/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/etc", "/opt"):
+        cmd += ["--ro-bind-try", d, d]
+    for d in {os.path.realpath(sys.prefix), os.path.realpath(sys.base_prefix)}:
+        cmd += ["--ro-bind-try", d, d]
+    cmd += ["--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--bind", wd, wd]
+    for real in _inputs():
+        cmd += ["--ro-bind-try", real, real]
+    cmd += ["--chdir", wd, "--setenv", "HOME", wd, "--setenv", "TMPDIR", "/tmp"]
+    for k in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
+        env.pop(k, None)
+        if closed_book() and mode == "no-netns":
+            env[k] = _DEAD_PROXY
+    if closed_book() and mode == "no-netns":
+        env["NO_PROXY"] = env["no_proxy"] = ""
+    return cmd + argv, env
 
 
 def register_tool(name: str, description: str, parameters: dict):
@@ -151,12 +339,16 @@ def _python_execute(code: str) -> str:
         tmp_path = f.name
 
     try:
+        import sys as _sys
+        _note_reach("python_execute", code)
+        argv, env = _sandbox([_sys.executable, tmp_path])
         result = subprocess.run(
-            ["python", tmp_path],
+            argv,
             capture_output=True,
             text=True,
             timeout=120,
             cwd=staging,
+            env=env,
         )
         output = ""
         if result.stdout:
@@ -201,14 +393,9 @@ def _bash_execute(command: str) -> str:
     staging = os.environ.get("DRA_AGENT_WORKDIR", os.getcwd())
 
     try:
-        result = subprocess.run(
-            command,
-            shell=True,
-            capture_output=True,
-            text=True,
-            timeout=120,
-            cwd=staging,
-        )
+        _note_reach("bash_execute", command)
+        argv, env = _sandbox(["bash", "-c", command])
+        result = subprocess.run(argv, capture_output=True, text=True, timeout=120, cwd=staging, env=env)
         output = ""
         if result.stdout:
             output += result.stdout
@@ -217,6 +404,8 @@ def _bash_execute(command: str) -> str:
         return (output.strip() or "[no output]")[:15000]
     except subprocess.TimeoutExpired:
         return "[error] execution timed out (120s)"
+    except RuntimeError:
+        raise                          # no sandbox: stop the run rather than let the agent work without one
     except Exception as e:
         return f"[error] {e}"
 
@@ -415,9 +604,11 @@ def _read_file(path: str, max_chars: int = -1) -> str:
     if max_chars < 0:
         max_chars = DEFAULT_READ_CHARS
 
-    staging = os.environ.get("INDRAYUDH_STAGING_DIR", os.getcwd())
+    staging = os.environ.get("DRA_AGENT_WORKDIR", os.environ.get("INDRAYUDH_STAGING_DIR", os.getcwd()))
     if not os.path.isabs(path):
         path = os.path.join(staging, path)
+    if _confine(path, "read_file") is None:
+        return _outside(path)
     if not os.path.isfile(path):
         return f"[error] file not found: {path}"
 
@@ -647,6 +838,8 @@ def _write_file(path: str, content: str) -> str:
 
     if not os.path.isabs(path):
         path = os.path.join(staging, path)
+    if _confine(path, "write_file") is None or os.path.realpath(path) in _inputs():
+        return _outside(path) if _confine(path, "write_file") is None else f"[error] {path}: input files are read-only"
 
     try:
         os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
@@ -682,6 +875,8 @@ def _list_directory(path: str = ".") -> str:
 
     if not os.path.isabs(path):
         path = os.path.join(staging, path)
+    if _confine(path, "list_directory") is None:
+        return _outside(path)
 
     if not os.path.isdir(path):
         return f"[error] not a directory: {path}"
@@ -722,6 +917,8 @@ def _list_directory(path: str = ".") -> str:
     },
 )
 def _web_fetch(url: str) -> str:
+    if closed_book():
+        return _CLOSED_REFUSAL
     import urllib.request
     import urllib.error
 
@@ -833,6 +1030,8 @@ def _search_in_file(path: str, query: str, context_lines: int = 3) -> str:
     staging = os.environ.get("DRA_AGENT_WORKDIR", os.getcwd())
     if not os.path.isabs(path):
         path = os.path.join(staging, path)
+    if _confine(path, "search_in_file") is None:
+        return _outside(path)
 
     if not os.path.isfile(path):
         return f"[error] file not found: {path}"
@@ -939,6 +1138,8 @@ def _web_search(query: str, max_results: int = 5) -> str:
     quality — DDG returns far weaker results on institutional/government/data
     queries, which is exactly where DRA tasks need the web.
     """
+    if closed_book():
+        return _CLOSED_REFUSAL
     serper_key = os.environ.get("SERPER_API_KEY")
     if serper_key:
         try:

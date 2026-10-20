@@ -101,6 +101,8 @@ class RunResult:
     citations: list = field(default_factory=list)        # [{url, title, snippet}]
     output_files: list = field(default_factory=list)     # local paths
     output_file_errors: dict = field(default_factory=dict)
+    escape_attempts: list = field(default_factory=list)   # refused reads/commands outside the task folder
+    length_continuations: int = 0                          # responses cut off at the output limit that the run continued
 
     # Legacy flat tool call log (kept for backward compatibility)
     tool_calls: list = field(default_factory=list)       # [ToolCall]
@@ -118,6 +120,7 @@ class RunResult:
     completed: bool = False
     forced_stop: bool = False
     error: Optional[str] = None
+    closed_book: bool = False        # no web: web tools withheld, code tools without network
 
     # Timing
     total_duration_sec: float = 0.0

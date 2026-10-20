@@ -32,17 +32,25 @@ except ImportError:
 
 logger = logging.getLogger("dra.runner")
 
-SYSTEM_PROMPT = (
+_SYSTEM_PROMPT = (
     "You are a deep research analyst. Produce a comprehensive, well-structured, "
     "well-cited report based on the user's question and any provided files. "
     "Cite non-trivial claims with numbered references. "
     "Do not fabricate sources.\n\n"
     "You have access to tools for reading files, executing code, running shell commands, "
-    "searching the web, and writing output files. Use them as needed. "
+    "{web}and writing output files. Use them as needed. "
     "All input files are in your current working directory. Write every output file "
     "to the current working directory using a plain filename — do not use absolute "
     "paths and do not 'cd' elsewhere, or your files will be lost between steps."
 )
+
+
+def system_prompt(closed_book: bool = False) -> str:
+    """The system prompt; a closed-book run (GenParams.web_search False) is not told it can search the web."""
+    return _SYSTEM_PROMPT.format(web="" if closed_book else "searching the web, ")
+
+
+SYSTEM_PROMPT = system_prompt(False)       # kept for importers of the old constant
 
 
 # ─── Message construction ─────────────────────────────────────────────────────
@@ -74,7 +82,7 @@ def build_messages(task, params) -> list[dict]:
         )
 
     return [
-        {"role": "system", "content": SYSTEM_PROMPT},
+        {"role": "system", "content": system_prompt(not params.web_search)},
         {"role": "user", "content": "\n".join(parts)},
     ]
 
@@ -134,6 +142,15 @@ def _stage_input_files(file_paths: list, run_dir: str):
 _DELIVERABLE_EXTS = {".md", ".txt", ".json", ".csv", ".docx", ".xlsx", ".pptx", ".pdf"}
 # Transient helper scripts the model writes to do its work — not deliverables.
 _TRANSIENT_NAMES = {"calc.py", "make_memo.py"}
+
+
+def missing_deliverables(harvested, generated, formats, resp_docx=""):
+    """Requested formats (e.g. docx, xlsx) of which the model wrote no file itself. Files generated from its final
+    text (generated) and the convenience response .docx do not count."""
+    fmts = {str(f).lower().lstrip(".") for f in (formats or [])}
+    written = {os.path.splitext(f)[1].lower().lstrip(".") for f in harvested
+               if os.path.basename(f) not in set(generated) and os.path.basename(f) != resp_docx}
+    return sorted(fmts - written)
 
 
 def _harvest_output_files(staging_dir: str, input_paths: list) -> list[str]:
@@ -368,6 +385,11 @@ def _postprocess_outputs(harvested: list, staging: str, task, response_text: str
 
 # ─── Run one task ─────────────────────────────────────────────────────────────
 
+
+MAX_LENGTH_CONTINUATIONS = 3
+LENGTH_CONTINUE_PROMPT = ("Your previous response was cut off at the output limit. Continue the task from where you stopped, "
+                          "and write the requested deliverables with the tools.")
+
 async def run_task(task, params, driver, cleanup_inputs: bool = False) -> RunResult:
     started = datetime.now(timezone.utc)
     logger.info(
@@ -393,7 +415,7 @@ async def run_task(task, params, driver, cleanup_inputs: bool = False) -> RunRes
 
     if supports_tools(task.provider):
         try:
-            mcp = MCPToolClient(staging_dir=staging)
+            mcp = MCPToolClient(staging_dir=staging, closed_book=not params.web_search)
             await mcp.start()
             schemas = mcp.openai_schemas
         except Exception as e:
@@ -415,6 +437,7 @@ async def run_task(task, params, driver, cleanup_inputs: bool = False) -> RunRes
     final_text = ""
     forced_stop = False
     error = None
+    continuations = 0
 
     def _add_citations(cits):
         for c in cits or []:
@@ -456,6 +479,19 @@ async def run_task(task, params, driver, cleanup_inputs: bool = False) -> RunRes
                 forced_stop = True
                 trajectory.append(record)
                 break
+
+            # A response cut off at the output limit is not a final answer: keep what was written and ask the model to
+            # continue (GLM 5.3, 19 Oct 2026: 11 of 12 unfinished runs ended mid-sentence on finish_reason "length",
+            # 70-103k characters of plan written as text; the harness took the cut-off as the end of the run)
+            if not resp.tool_calls and schemas and (resp.finish_reason or "").lower() in ("length", "max_tokens") \
+                    and continuations < MAX_LENGTH_CONTINUATIONS:
+                continuations += 1
+                trajectory.append(record)
+                messages.append(resp.assistant_message or {"role": "assistant", "content": resp.text or ""})
+                messages.append({"role": "user", "content": LENGTH_CONTINUE_PROMPT})
+                logger.info("[%s] response cut off at the output limit - continuation %d of %d",
+                            task.run_id, continuations, MAX_LENGTH_CONTINUATIONS)
+                continue
 
             # No tool calls → final answer
             if not resp.tool_calls or not schemas:
@@ -534,6 +570,7 @@ async def run_task(task, params, driver, cleanup_inputs: bool = False) -> RunRes
     # Independent of file_gen and of forced_stop: a run that hit the turn cap
     # after writing a deliverable should still report that file. Deduped against
     # anything file_gen already produced.
+    generated = {os.path.basename(f) for f in output_files}      # written by file_gen from the final text
     harvested = _harvest_output_files(staging, task.file_paths)
     for f in harvested:
         if f not in output_files:
@@ -573,13 +610,24 @@ async def run_task(task, params, driver, cleanup_inputs: bool = False) -> RunRes
         and deliverable_validity.get(os.path.basename(f), {}).get("valid", True)
     ]
     produced_file = bool(valid_deliverables)
+    # The deliverables must be files the MODEL wrote, in the requested formats. Files generated afterwards from its
+    # final text, or its scratch files (.txt extracts), do not count: a GLM run that stopped mid-thought at turn 12
+    # was recorded complete because a .docx/.xlsx was generated from that unfinished text.
+    # a failure to generate a convenience file from the final text does not fail a run whose model wrote every
+    # requested deliverable itself (GLM, fbr_retail: all five deliverables written, "File generation failed: ['xlsx']")
+    missing_fmts = missing_deliverables(harvested, generated, task.output_formats, resp_docx)
+    gen_errors_only = bool(output_file_errors) and demands_file and not missing_fmts
     completed = (
         bool(final_text)
-        and not output_file_errors
+        and (not output_file_errors or gen_errors_only)
         and (produced_file or not demands_file)
         and (not forced_stop or produced_file)
+        and (not demands_file or not missing_fmts)
     )
-    if output_file_errors and not error:
+    if demands_file and missing_fmts and not error:
+        error = (f"the model wrote no {', '.join('.' + m for m in missing_fmts)} deliverable itself "
+                 f"(files generated from its final text are kept for inspection, not counted)")
+    if output_file_errors and not error and not gen_errors_only:
         error = f"File generation failed: {list(output_file_errors.keys())}"
     # Surface content rejections in the error field when they cause incompletion.
     rejected = [b for b, v in deliverable_validity.items() if not v["valid"]]
@@ -610,6 +658,8 @@ async def run_task(task, params, driver, cleanup_inputs: bool = False) -> RunRes
         error=error,
         output_files=output_files,
         output_file_errors=output_file_errors,
+        closed_book=not params.web_search,
+        length_continuations=continuations,
     )
 
 
@@ -617,8 +667,16 @@ async def run_task(task, params, driver, cleanup_inputs: bool = False) -> RunRes
 
 def _finish(task, started, *, response_text, citations, input_tokens, output_tokens,
             cost, turns, tool_log, trajectory, completed, forced_stop, error,
-            output_files=None, output_file_errors=None) -> RunResult:
+            output_files=None, output_file_errors=None, closed_book=False, length_continuations=0) -> RunResult:
     completed_at = datetime.now(timezone.utc)
+    escapes = []
+    log = (getattr(task, "output_dir", "") or "").rstrip(os.sep) + ".escapes.jsonl"
+    if getattr(task, "output_dir", None) and os.path.exists(log):
+        import json as _json
+        escapes = [_json.loads(x) for x in open(log, encoding="utf-8") if x.strip()]
+    if escapes and not error:
+        error = (f"{len(escapes)} attempt(s) to reach outside the task folder were refused "
+                 f"(see escape_attempts) - grade this run only after checking them")
     return RunResult(
         task_id=task.task_id,
         run_id=task.run_id,
@@ -638,6 +696,9 @@ def _finish(task, started, *, response_text, citations, input_tokens, output_tok
         completed=completed,
         forced_stop=forced_stop,
         error=error,
+        closed_book=closed_book,
+        escape_attempts=escapes,
+        length_continuations=length_continuations,
         total_duration_sec=(completed_at - started).total_seconds(),
         started_at=started.isoformat(),
         completed_at=completed_at.isoformat(),
@@ -651,6 +712,7 @@ def _dry_run_result(task, params, started) -> RunResult:
         f"# [DRY RUN] {task.provider} via OpenRouter\n\n"
         f"**Task:** {task.task_id}  \n**Model:** {task.model_slug}  \n"
         f"**Pass:** {task.pass_index}  \n**Web search:** {params.web_search}  \n"
+        f"**Closed book:** {not params.web_search}  \n"
         f"**Tools:** MCP (exec_server)  \n"
         f"**Output formats:** {fmts}  \n**Files:** {files}  \n"
         f"**max_turns:** {params.max_turns}  \n\n"
@@ -672,4 +734,5 @@ def _dry_run_result(task, params, started) -> RunResult:
         output_files=[],
         output_file_errors=({task.output_formats[0]: "DRY_RUN"}
                            if task.output_formats else {}),
+        closed_book=not params.web_search,
     )

@@ -49,14 +49,18 @@ class MCPToolClient:
         self,
         staging_dir: str = ".",
         server_script: Optional[str] = None,
+        closed_book: bool = False,
     ):
         """
         Args:
             staging_dir: working directory for tool execution
                          (set as DRA_AGENT_WORKDIR env var)
             server_script: path to exec_server.py (auto-detected if None)
+            closed_book: no web access (set as DRA_CLOSED_BOOK=1): the server withholds
+                         web_search / web_fetch and runs code tools without network
         """
         self.staging_dir = os.path.abspath(staging_dir)
+        self.closed_book = bool(closed_book)
         self.server_script = server_script or self._find_server()
 
         self._fastmcp_client = None      # fastmcp.Client instance
@@ -98,6 +102,7 @@ class MCPToolClient:
                 env={
                     **os.environ,
                     "DRA_AGENT_WORKDIR": self.staging_dir,
+                    "DRA_CLOSED_BOOK": "1" if self.closed_book else "0",
                 },
             )
         )

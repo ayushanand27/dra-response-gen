@@ -111,11 +111,13 @@ REQUIRED_FIELDS = {"task_id", "prompt"}
 # Detects when a prompt explicitly asks for a generated file deliverable.
 # Sentence-level + verb-gated to avoid matching input-file references.
 
-_OUTPUT_VERBS = r'(?:present|output|create|produce|generate|deliver|build|save|write|export)'
+_OUTPUT_VERBS = r'(?:present|output|create|produce|generate|deliver|build|save|write|export|prepare)'
 
 _FORMAT_PATTERNS: dict[str, re.Pattern] = {
     "xlsx": re.compile(rf'(?i)\b{_OUTPUT_VERBS}\b[^.!?\n]{{0,120}}\b(?:excel|xlsx|spreadsheet|workbook)\b'),
-    "docx": re.compile(r'(?i)\bword\s+doc(?:ument)?\b'),
+    # "Word document", "Word file", or "(Word)" after a named deliverable ("credit paper (Word)"): a request that named
+    # Word only as "(Word)" was detected as CSV-only, and the harness told the model to write the paper as a CSV
+    "docx": re.compile(r'(?i)\bword\s+(?:doc(?:ument)?|file)\b|\(\s*word\b'),
     "pptx": re.compile(rf'(?i)\b{_OUTPUT_VERBS}\b[^.!?\n]{{0,120}}\b(?:powerpoint|pptx|slide\s?deck|presentation)\b'),
     "pdf":  re.compile(rf'(?i)\b{_OUTPUT_VERBS}\b[^.!?\n]{{0,120}}\b(?:pdf)\b'),
     "csv":  re.compile(rf'(?i)\b{_OUTPUT_VERBS}\b[^.!?\n]{{0,120}}\b(?:csv|comma[- ]separated)\b'),
@@ -255,6 +257,15 @@ def row_to_package(
 
 # ─── Batch loading ────────────────────────────────────────────────────────────
 
+def task_input_dir(staging: str, task_id: str) -> str:
+    """Where one task's input files are downloaded: <staging>/_inputs/<task_id>/ - never shared between tasks."""
+    import re as _re
+    safe = _re.sub(r"[^A-Za-z0-9_.-]+", "_", str(task_id)) or "task"
+    path = os.path.join(staging, "_inputs", safe)
+    os.makedirs(path, exist_ok=True)
+    return path
+
+
 def load_packages(
     csv_path: str,
     resolve_files: bool = False,
@@ -289,19 +300,36 @@ def load_packages(
         logger.info("File resolver staging: %s", staging)
 
     packages: list[PromptPackage] = []
+    skipped = []
     for row in rows:
         resolved_files = None
         if resolver and row.get("drive_url"):
             try:
-                resolved_files = resolver.resolve([row["drive_url"]])
+                # Each task's input files go to their own folder. The resolver writes a file under its Drive name, so
+                # with one shared folder every task in a batch overwrote the others' Issuer_Class_Schedule.xlsx,
+                # Limits_Register.xlsx, policy PDF... and each run saw another task's firm documents (GLM batch,
+                # 18 Oct 2026: the staples review found the software issuers' registers).
+                task_resolver = FileResolver(staging_dir=task_input_dir(resolver.staging_dir, row["task_id"]))
+                resolved_files = task_resolver.resolve([row["drive_url"]])
                 logger.info("[%s] Resolved %d file(s) from GDrive",
                             row["task_id"], len(resolved_files))
             except Exception as e:
                 logger.error("[%s] File resolution failed: %s", row["task_id"], e)
                 resolved_files = []
+        # A task whose input files could not be staged is NOT run: the agent would find an empty folder and write
+        # "blocked" deliverables, the run would count as complete, and the result would read as a pass or a fail of
+        # the task (Opus on fbj_restatement_msft, 17 Oct 2026: 2 runs, $0.50, nothing staged).
+        if resolver and not resolved_files:
+            why = ("no drive_link in the task row" if not row.get("drive_url")
+                   else "the Drive folder gave no files (check the link, its sharing with the service account, and the key)")
+            logger.error("[%s] SKIPPED - %s", row["task_id"], why)
+            skipped.append((row["task_id"], why))
+            continue
         packages.append(row_to_package(row, resolved_files))
 
-    logger.info("Created %d packages", len(packages))
+    if skipped and not packages:
+        raise SystemExit("no task has input files to run with: " + "; ".join(f"{t}: {w}" for t, w in skipped))
+    logger.info("Created %d packages (%d skipped for missing input files)", len(packages), len(skipped))
     return packages
 
 
