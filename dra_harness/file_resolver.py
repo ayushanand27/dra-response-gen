@@ -473,6 +473,30 @@ class FileResolver:
 
         return paths
 
+    def resolve_tree(self, folder_ref: str, dest_dir: str) -> str:
+        """Download a Drive folder as a TREE under dest_dir (sub-folders kept, names unprefixed) and return dest_dir.
+        For world tasks, whose folder is the agent's working folder; the flat resolution with `parent__name` prefixes
+        (resolve / _resolve_folder) stays the default for every other task."""
+        info = parse_gdrive_reference(folder_ref)
+        if not info or info["type"] != "folder":
+            raise ValueError(f"not a Drive folder reference: {folder_ref}")
+        os.makedirs(dest_dir, exist_ok=True)
+        self._resolve_folder_tree(info["id"], dest_dir)
+        return dest_dir
+
+    def _resolve_folder_tree(self, folder_id: str, dest_dir: str) -> None:
+        client = self._get_gdrive()
+        for f in client.list_folder(folder_id):
+            if f.get("mimeType") == "application/vnd.google-apps.folder":
+                sub = os.path.join(dest_dir, f.get("name", f["id"]))
+                os.makedirs(sub, exist_ok=True)
+                self._resolve_folder_tree(f["id"], sub)
+                continue
+            try:
+                client.download_file(f["id"], os.path.join(dest_dir, f["id"]))      # written as <dest_dir>/<drive name>
+            except Exception as e:
+                logger.error("Failed to download %s: %s", f.get("name"), e)
+
     def cleanup(self):
         """Remove the staging directory and all downloaded files."""
         if os.path.isdir(self.staging_dir):

@@ -34,6 +34,8 @@ class Task:
     output_dir: Optional[str] = None   # where generated files for this task go
     drive_url: str = ""
     sme_name: str = ""
+    world: str = ""              # world task: path of the staged world (a folder with me.json and firm.py); copied into
+                                 # output_dir, mutated in place by the agent, graded as a whole (runner.run_task)
 
     @property
     def run_id(self) -> str:

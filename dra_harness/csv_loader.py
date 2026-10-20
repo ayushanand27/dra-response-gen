@@ -77,6 +77,7 @@ class PromptPackage:
     output_formats: list = field(default_factory=list)  # e.g. ["xlsx"], detected from prompt
     drive_url: str = ""                              # the original Drive link (reference)
     sme_name: str = ""                               # optional, used for id fallback only
+    world: str = ""                                  # world task: the staged world folder (see is_world_dir)
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -105,6 +106,18 @@ COLUMN_ALIASES: dict[str, list[str]] = {
 
 # Fields that MUST resolve for the loader to proceed.
 REQUIRED_FIELDS = {"task_id", "prompt"}
+
+
+# ─── World tasks ──────────────────────────────────────────────────────────────
+# A world task's file column names ONE folder - the agent's working folder, with me.json and firm.py at its root
+# (tasksynth/factbank/world.py). The harness copies it per run, lets the agent mutate it, keeps it, and the state grader
+# diffs it against the staged original. Nothing in it is a "deliverable" to harvest or an "input" to clean up.
+
+WORLD_MARKERS = ("me.json", "firm.py")
+
+
+def is_world_dir(path: str) -> bool:
+    return bool(path) and os.path.isdir(path) and all(os.path.isfile(os.path.join(path, m)) for m in WORLD_MARKERS)
 
 
 # ─── Output format detection (inlined, no external dependency) ────────────────
@@ -245,6 +258,9 @@ def row_to_package(
         logger.info("[%s] Output formats: %s%s", row["task_id"], output_formats,
                     " (explicit)" if explicit else " (detected)")
 
+    world = file_paths[0] if len(file_paths) == 1 and is_world_dir(file_paths[0]) else ""
+    if world:
+        logger.info("[%s] World task: %s", row["task_id"], world)
     return PromptPackage(
         task_id=row["task_id"],
         prompt=row["prompt"],
@@ -252,6 +268,7 @@ def row_to_package(
         output_formats=output_formats,
         drive_url=row.get("drive_url", ""),
         sme_name=row.get("sme_name", ""),
+        world=world,
     )
 
 
@@ -303,7 +320,24 @@ def load_packages(
     skipped = []
     for row in rows:
         resolved_files = None
-        if resolver and row.get("drive_url"):
+        ref = row.get("drive_url", "")
+        if is_world_dir(ref):
+            # a local world folder is the task's input as it stands: never downloaded, flattened or copied here
+            resolved_files = [os.path.abspath(ref)]
+        elif resolver and ref and parse_gdrive_reference(ref) and parse_gdrive_reference(ref)["type"] == "folder":
+            # a Drive folder is first fetched as a tree; if it is a world it stays one, else the flat resolution below
+            try:
+                task_resolver = FileResolver(staging_dir=task_input_dir(resolver.staging_dir, row["task_id"]))
+                tree = task_resolver.resolve_tree(ref, os.path.join(task_resolver.staging_dir, "world"))
+                if is_world_dir(tree):
+                    resolved_files = [tree]
+                    logger.info("[%s] Resolved a world from GDrive: %s", row["task_id"], tree)
+                else:
+                    import shutil as _sh
+                    _sh.rmtree(tree, ignore_errors=True)
+            except Exception as e:
+                logger.error("[%s] World resolution failed: %s", row["task_id"], e)
+        if resolved_files is None and resolver and row.get("drive_url"):
             try:
                 # Each task's input files go to their own folder. The resolver writes a file under its Drive name, so
                 # with one shared folder every task in a batch overwrote the others' Issuer_Class_Schedule.xlsx,
@@ -319,7 +353,7 @@ def load_packages(
         # A task whose input files could not be staged is NOT run: the agent would find an empty folder and write
         # "blocked" deliverables, the run would count as complete, and the result would read as a pass or a fail of
         # the task (Opus on fbj_restatement_msft, 17 Oct 2026: 2 runs, $0.50, nothing staged).
-        if resolver and not resolved_files:
+        if (resolver or is_world_dir(ref)) and not resolved_files:
             why = ("no drive_link in the task row" if not row.get("drive_url")
                    else "the Drive folder gave no files (check the link, its sharing with the service account, and the key)")
             logger.error("[%s] SKIPPED - %s", row["task_id"], why)

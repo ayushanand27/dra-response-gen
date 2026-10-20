@@ -57,6 +57,7 @@ def build_tasks(packages, cfg: PipelineConfig) -> list[Task]:
                     output_dir=run_dir,
                     drive_url=pkg.drive_url,
                     sme_name=pkg.sme_name,
+                    world=pkg.world,
                 ))
     return tasks
 
@@ -149,12 +150,14 @@ def _cleanup_batch(tasks: list[Task], run_dicts: list[dict], cfg: PipelineConfig
         fp_cache: dict = {}
         removed = freed = 0
         for t in tasks:
+            if getattr(t, "world", ""):
+                continue                              # a world run folder IS the result: never cleaned
             key = tuple(sorted(t.file_paths))
             if key not in fp_cache:
                 fp_cache[key] = input_fingerprints(t.file_paths)
             st = clean_run_dir(t.output_dir, t.file_paths, keep=keep_by_run.get(t.run_id), fingerprints=fp_cache[key])
             removed += st["removed"]; freed += st["bytes"]
-        all_inputs = sorted({p for t in tasks for p in t.file_paths})
+        all_inputs = sorted({p for t in tasks if not getattr(t, "world", "") for p in t.file_paths})
         st = clean_staged_inputs(all_inputs, cfg.staging_dir)
         removed += st["removed"]; freed += st["bytes"]
         logger.info("Cleanup: removed %d input file(s), %.1f MB freed%s", removed, freed / 1e6,

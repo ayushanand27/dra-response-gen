@@ -45,8 +45,22 @@ _SYSTEM_PROMPT = (
 )
 
 
-def system_prompt(closed_book: bool = False) -> str:
-    """The system prompt; a closed-book run (GenParams.web_search False) is not told it can search the web."""
+_WORLD_SYSTEM_PROMPT = (
+    "You are an analyst at the firm. Your current working directory is your working folder at the firm: it holds the "
+    "firm's documents (policy/), the issuers' filings (filings/), your inbox (inbox/, one JSON file per message), the "
+    "firm's chat channels (slack/), the ticket system (tickets/) and the firm's command-line tool firm.py. Work the "
+    "request in your inbox under the firm's policy. Act in the firm's systems only through firm.py (python firm.py "
+    "send | post | ticket; run it with no arguments for usage); every file you produce or change stays in the working "
+    "directory, under relative paths. You have access to tools for reading files, executing code, running shell "
+    "commands{web} and writing files. Do not 'cd' elsewhere."
+)
+
+
+def system_prompt(closed_book: bool = False, world: bool = False) -> str:
+    """The system prompt; a closed-book run (GenParams.web_search False) is not told it can search the web. A world
+    task gets the firm-analyst prompt instead of the research-report one."""
+    if world:
+        return _WORLD_SYSTEM_PROMPT.format(web="" if closed_book else ", searching the web")
     return _SYSTEM_PROMPT.format(web="" if closed_book else "searching the web, ")
 
 
@@ -64,8 +78,12 @@ def build_messages(task, params) -> list[dict]:
     library hand-holding, no reactive coaching.
     """
     parts = [task.prompt]
+    world = bool(getattr(task, "world", ""))
 
-    if task.file_paths:
+    if world:
+        parts.append("\n\nThis request is also in your inbox (inbox/). The firm's documents, the filings and firm.py are in "
+                     "your working directory.")
+    elif task.file_paths:
         parts.append(
             "\n\nReference files have been provided in your working directory. "
             "Use your tools to list, read, and analyze them."
@@ -82,7 +100,7 @@ def build_messages(task, params) -> list[dict]:
         )
 
     return [
-        {"role": "system", "content": system_prompt(not params.web_search)},
+        {"role": "system", "content": system_prompt(not params.web_search, world)},
         {"role": "user", "content": "\n".join(parts)},
     ]
 
@@ -134,6 +152,53 @@ def _stage_input_files(file_paths: list, run_dir: str):
             # Windows or filesystem doesn't support symlinks — fall back to copy
             import shutil
             shutil.copy2(src, dst)
+
+
+# ─── Stage a world ───────────────────────────────────────────────────────────
+
+def _stage_world(world: str, run_dir: str) -> None:
+    """Copy the world into the run folder: a real tree, no symlinks, so every file is the agent's to change and
+    nothing is read-only (tools._inputs collects symlinks only). A copy per run: N passes never share a world."""
+    import shutil
+    if os.path.isdir(run_dir) and os.listdir(run_dir):
+        shutil.rmtree(run_dir)
+    shutil.copytree(world, run_dir, symlinks=False)
+
+
+def _world_outputs(run_dir: str, world: str) -> list[str]:
+    """Files the agent added to the world that read as deliverables: attachments named in outbox/*.json, plus every
+    new file with a deliverable extension outside the fixture folders. For the result record only - the state grader
+    reads the whole folder."""
+    import json as _json
+    seeded = set()
+    for root, _d, files in os.walk(world):
+        for n in files:
+            seeded.add(os.path.relpath(os.path.join(root, n), world))
+    out: list[str] = []
+    for p in sorted(glob_files(os.path.join(run_dir, "outbox"), "*.json")):
+        try:
+            for a in _json.load(open(p)).get("attachments") or []:
+                full = os.path.join(run_dir, a)
+                if os.path.isfile(full) and full not in out:
+                    out.append(full)
+        except Exception:
+            continue
+    for root, _d, files in os.walk(run_dir):
+        rel_root = os.path.relpath(root, run_dir)
+        if rel_root.split(os.sep)[0] in ("outbox", "tickets", "slack", "inbox", "filings", "policy"):
+            continue
+        for n in sorted(files):
+            full = os.path.join(root, n)
+            rel = os.path.relpath(full, run_dir)
+            if rel in seeded or os.path.splitext(n)[1].lower() not in _DELIVERABLE_EXTS or full in out:
+                continue
+            out.append(full)
+    return out
+
+
+def glob_files(folder: str, pattern: str) -> list[str]:
+    import glob as _glob
+    return _glob.glob(os.path.join(folder, pattern))
 
 
 # ─── Harvest model-generated deliverables ─────────────────────────────────────
@@ -405,7 +470,11 @@ async def run_task(task, params, driver, cleanup_inputs: bool = False) -> RunRes
     if not staging:
         raise RuntimeError(f"task {task.task_id} has no output_dir — pipeline.build_tasks must set it")
     os.makedirs(staging, exist_ok=True)
-    _stage_input_files(task.file_paths, staging)
+    world = getattr(task, "world", "") or ""
+    if world:
+        _stage_world(world, staging)
+    else:
+        _stage_input_files(task.file_paths, staging)
 
     messages = build_messages(task, params)
 
@@ -556,6 +625,20 @@ async def run_task(task, params, driver, cleanup_inputs: bool = False) -> RunRes
     finally:
         if mcp:
             await mcp.stop()
+
+    # ── World task: the run folder is the result ──────────────────
+    # No file generation from the final text, no harvest, no renaming, no content verdict and no cleanup: every one of
+    # those edits the folder the state grader diffs. output_files lists what the agent added, for the record.
+    if world:
+        return _finish(
+            task, started,
+            response_text=final_text, citations=citations, input_tokens=in_tok, output_tokens=out_tok, cost=cost,
+            turns=turns, tool_log=tool_log, trajectory=trajectory,
+            completed=bool(final_text) and not forced_stop and error is None,
+            forced_stop=forced_stop, error=error,
+            output_files=_world_outputs(staging, world), output_file_errors={},
+            closed_book=not params.web_search, length_continuations=continuations,
+        )
 
     # ── File generation ───────────────────────────────────────────
     output_files: list = []
