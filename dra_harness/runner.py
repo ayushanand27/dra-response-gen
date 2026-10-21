@@ -158,11 +158,27 @@ def _stage_input_files(file_paths: list, run_dir: str):
 
 def _stage_world(world: str, run_dir: str) -> None:
     """Copy the world into the run folder: a real tree, no symlinks, so every file is the agent's to change and
-    nothing is read-only (tools._inputs collects symlinks only). A copy per run: N passes never share a world."""
+    nothing is read-only (tools._inputs collects symlinks only). A copy per run: N passes never share a world.
+    Folders the world's manifest (world.json, "readonly") names - the filings mirror, the records archive - are
+    symlinked instead of copied: tools._inputs collects the links, bubblewrap binds them read-only, and gigabytes of
+    filings are never duplicated per pass."""
+    import json as _json
     import shutil
-    if os.path.isdir(run_dir) and os.listdir(run_dir):
+    if os.path.isdir(run_dir):                   # run_task has already created it (empty); a rerun may have left a copy
         shutil.rmtree(run_dir)
-    shutil.copytree(world, run_dir, symlinks=False)
+    readonly: list[str] = []
+    mp = os.path.join(world, "world.json")
+    if os.path.isfile(mp):
+        try:
+            readonly = [r.strip("/").replace("/", os.sep) for r in (_json.load(open(mp)).get("readonly") or [])]
+        except Exception:
+            readonly = []
+    ro = {r for r in readonly if os.path.isdir(os.path.join(world, r))}
+    shutil.copytree(world, run_dir, symlinks=False, ignore=lambda d, names: [n for n in names if os.path.relpath(os.path.join(d, n), world) in ro])
+    for r in sorted(ro):
+        dst = os.path.join(run_dir, r)
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        os.symlink(os.path.abspath(os.path.join(world, r)), dst)
 
 
 def _world_outputs(run_dir: str, world: str) -> list[str]:
@@ -175,14 +191,25 @@ def _world_outputs(run_dir: str, world: str) -> list[str]:
         for n in files:
             seeded.add(os.path.relpath(os.path.join(root, n), world))
     out: list[str] = []
+    attachments: list[str] = []
     for p in sorted(glob_files(os.path.join(run_dir, "outbox"), "*.json")):
         try:
-            for a in _json.load(open(p)).get("attachments") or []:
-                full = os.path.join(run_dir, a)
-                if os.path.isfile(full) and full not in out:
-                    out.append(full)
+            attachments += _json.load(open(p)).get("attachments") or []
         except Exception:
             continue
+    if os.path.isfile(os.path.join(run_dir, "firm.db")):                    # version 3: the outbox is in the store
+        try:
+            import sqlite3
+            c = sqlite3.connect(os.path.join(run_dir, "firm.db"))
+            for (att,) in c.execute("SELECT attachments FROM messages WHERE folder='outbox'"):
+                attachments += _json.loads(att or "[]")
+            c.close()
+        except Exception:
+            pass
+    for a in attachments:
+        full = os.path.join(run_dir, a)
+        if os.path.isfile(full) and full not in out:
+            out.append(full)
     for root, _d, files in os.walk(run_dir):
         rel_root = os.path.relpath(root, run_dir)
         if rel_root.split(os.sep)[0] in ("outbox", "tickets", "slack", "inbox", "filings", "policy"):

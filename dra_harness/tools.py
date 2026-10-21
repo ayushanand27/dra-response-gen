@@ -155,6 +155,14 @@ def _inputs() -> set:
                 p = os.path.join(wd, n)
                 if os.path.islink(p):
                     _INPUTS.add(os.path.realpath(p))
+            # a world's read-only folders may be linked one level down (policy/archive): find links under real dirs
+            for root, dirs, _files in os.walk(wd):
+                if os.path.islink(root):
+                    continue
+                for d in list(dirs):
+                    q = os.path.join(root, d)
+                    if os.path.islink(q):
+                        _INPUTS.add(os.path.realpath(q)); dirs.remove(d)
         except OSError:
             pass
     return _INPUTS
@@ -176,6 +184,8 @@ def _confine(path: str, tool: str):
     p = path if os.path.isabs(path) else os.path.join(wd, path)
     real = os.path.realpath(p)
     if real == wd or real.startswith(wd + os.sep) or real in _inputs():
+        return p
+    if any(os.path.isdir(i) and real.startswith(i + os.sep) for i in _inputs()):    # a file inside a read-only input folder
         return p
     _log_escape(tool, path)
     return None
@@ -838,7 +848,8 @@ def _write_file(path: str, content: str) -> str:
 
     if not os.path.isabs(path):
         path = os.path.join(staging, path)
-    if _confine(path, "write_file") is None or os.path.realpath(path) in _inputs():
+    real = os.path.realpath(path if os.path.isabs(path) else os.path.join(_workdir(), path))
+    if _confine(path, "write_file") is None or real in _inputs() or any(os.path.isdir(i) and real.startswith(i + os.sep) for i in _inputs()):
         return _outside(path) if _confine(path, "write_file") is None else f"[error] {path}: input files are read-only"
 
     try:
