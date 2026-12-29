@@ -85,9 +85,11 @@ _RANGE_AT_EQ = re.compile(
 _BASIS = re.compile(r"\([^)]*\)|\b(?:computed\s+)?using\b.*", re.IGNORECASE)
 
 #: A wrong figure the verifier rules out after its target: "= 44.0% ...; reporting
-#: 29.6% fails", "= 7.2%, not the internal 4.8% placeholder".
+#: 29.6% fails", "= 7.2%, not the internal 4.8% placeholder". "= 4.8% is not the
+#: rate to use" rules out the figure before it, so it is left alone.
 _RULED_OUT = re.compile(
-    r"\breporting\s[^;]*?\sfails\b|\bnot\s+the\s.*", re.IGNORECASE)
+    r"\breporting\s[^;]*?\sfails\b|(?<!\bis )(?<!\bwas )\bnot\s+the\s.*",
+    re.IGNORECASE)
 
 #: string: '= "exact"'
 _STR = re.compile(r'=\s*"(?P<val>[^"]+)"')

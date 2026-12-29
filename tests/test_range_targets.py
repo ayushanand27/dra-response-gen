@@ -58,6 +58,10 @@ class RuledOutFigures(unittest.TestCase):
         self.assertEqual(expected, {})
         self.assertEqual(problems[0]["form"], "multi")
 
+    def test_a_figure_ruled_out_before_the_right_one_is_not_frozen(self):
+        self.assertIsNone(
+            parse_target("Growth rate = 4.8% is not the figure to use, 7.2% is")["value"])
+
 
 if __name__ == "__main__":
     unittest.main()
